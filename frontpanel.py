@@ -25,6 +25,18 @@ LOG = logging.getLogger("asustor-frontpanel")
 STATUS_GPIO = 47
 STATUS_OFF_VALUE = 1
 RED_GPIOS = (4, 6, 8, 17, 19, 39, 36, 33, 29, 22)
+AS6510T_BAY_PATHS: dict[int, str] = {
+    1: "pci-0000:0a:00.0-ata-2",
+    2: "pci-0000:0a:00.0-ata-1",
+    3: "pci-0000:00:14.0-ata-3",
+    4: "pci-0000:07:00.0-ata-2",
+    5: "pci-0000:00:14.0-ata-4",
+    6: "pci-0000:07:00.0-ata-1",
+    7: "pci-0000:09:00.0-ata-2",
+    8: "pci-0000:08:00.0-ata-2",
+    9: "pci-0000:09:00.0-ata-1",
+    10: "pci-0000:08:00.0-ata-1",
+}
 IT87CTL = os.getenv("IT87CTL", "/usr/local/bin/it87ctl")
 LCD_DEVICE = os.getenv("LCD_DEVICE", "/host-dev/ttyS1")
 DISK_ROOT = Path(os.getenv("DISK_ROOT", "/host-dev"))
@@ -36,6 +48,9 @@ TRUENAS_API_URL = os.getenv("TRUENAS_API_URL", "wss://192.168.1.5/api/current")
 TRUENAS_API_USERNAME = os.getenv("TRUENAS_API_USERNAME", "")
 TRUENAS_API_KEY = os.getenv("TRUENAS_API_KEY", "")
 TRUENAS_TLS_VERIFY = os.getenv("TRUENAS_TLS_VERIFY", "false").lower() == "true"
+TRUENAS_API_TIMEOUT = max(5.0, float(os.getenv("TRUENAS_API_TIMEOUT", "30")))
+
+
 def primary_ip() -> str:
     configured = os.getenv("PRIMARY_IP", "").strip()
     if configured:
@@ -73,11 +88,29 @@ def parse_bay_map(value: str) -> dict[int, Path]:
         except ValueError as exc:
             raise ValueError(f"invalid BAY_DEVICE_MAP item {item!r}: {exc}") from exc
     return result
-def discover_disks() -> dict[int, Path]:
-    """Provide a default bay map; TrueNAS remains authoritative for health."""
-    devices = sorted(DISK_ROOT.glob("sd[a-z]"))
+def discover_disks(disk_root: Path | None = None) -> dict[int, Path]:
+    """Discover populated bays using AS6510T PCI/ATA paths when available."""
+    root = disk_root or DISK_ROOT
+    by_path_dir = root / "disk" / "by-path"
+    if by_path_dir.is_dir():
+        discovered = {
+            bay: by_path_dir / path_name
+            for bay, path_name in AS6510T_BAY_PATHS.items()
+            if (by_path_dir / path_name).exists()
+        }
+        if discovered:
+            return discovered
+    devices = sorted(root.glob("sd[a-z]"))
     return {bay: path for bay, path in enumerate(devices[:10], 1)}
 
+
+def resolve_devname(path: Path) -> str | None:
+    """Resolve a bay path (including /dev/disk/by-path symlinks) to a kernel devname."""
+    if path.is_symlink():
+        return path.resolve().name if path.exists() else None
+    if path.parent.name == "by-path" and not path.exists():
+        return None
+    return path.resolve().name if path.exists() else path.name
 
 
 
@@ -120,34 +153,60 @@ class TrueNASClient:
             return any(True for item in value if TrueNASClient._contains(item, needles))
         return isinstance(value, str) and any(needle and needle.lower() in value.lower() for needle in needles)
 
-    def refresh(self, mapping: dict[int, Path]) -> list[DiskState]:
+    def _query_inventory(self) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
         from websockets.sync.client import connect
 
         if not self.username or not self.api_key:
             raise RuntimeError("TRUENAS_API_USERNAME and TRUENAS_API_KEY are required")
-        connect_options = {"open_timeout": 10, "close_timeout": 5}
+        connect_options: dict[str, object] = {
+            "open_timeout": TRUENAS_API_TIMEOUT,
+            "close_timeout": 5,
+        }
         if self.url.startswith("wss://") and not TRUENAS_TLS_VERIFY:
             connect_options["ssl"] = ssl._create_unverified_context()
-        with connect(self.url, **connect_options) as socket:
-            auth = self._call(
-                socket,
-                "auth.login_ex",
-                [{"mechanism": "API_KEY_PLAIN", "username": self.username, "api_key": self.api_key}],
-            )
-            if not isinstance(auth, dict) or auth.get("response_type") != "SUCCESS":
-                raise RuntimeError(f"TrueNAS authentication failed: {auth!r}")
-            disks = self._call(socket, "disk.query", [])
-            alerts = self._call(socket, "alert.list", [])
-        disk_records = disks if isinstance(disks, list) else []
-        active_alerts = [
-            alert for alert in alerts if isinstance(alert, dict) and not alert.get("dismissed", False)
-        ] if isinstance(alerts, list) else []
+
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                socket = connect(self.url, **connect_options)
+                try:
+                    auth = self._call(
+                        socket,
+                        "auth.login_ex",
+                        [{"mechanism": "API_KEY_PLAIN", "username": self.username, "api_key": self.api_key}],
+                    )
+                    if not isinstance(auth, dict) or auth.get("response_type") != "SUCCESS":
+                        raise RuntimeError(f"TrueNAS authentication failed: {auth!r}")
+                    disks = self._call(socket, "disk.query", [])
+                    alerts = self._call(socket, "alert.list", [])
+                finally:
+                    try:
+                        socket.close()
+                    except Exception as close_exc:
+                        LOG.debug("Ignoring WebSocket close error: %s", close_exc)
+                disk_records = [d for d in disks if isinstance(d, dict)] if isinstance(disks, list) else []
+                active_alerts = [
+                    alert for alert in alerts if isinstance(alert, dict) and not alert.get("dismissed", False)
+                ] if isinstance(alerts, list) else []
+                return disk_records, active_alerts
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    LOG.warning("TrueNAS API refresh attempt %d failed, retrying: %s", attempt + 1, exc)
+                    time.sleep(2)
+        assert last_exc is not None
+        raise last_exc
+
+    def refresh(self, mapping: dict[int, Path]) -> list[DiskState]:
+        disk_records, active_alerts = self._query_inventory()
         states: list[DiskState] = []
         for bay, path in sorted(mapping.items()):
-            devname = path.name
+            devname = resolve_devname(path)
+            if devname is None:
+                states.append(DiskState(bay, path, True, "device path missing"))
+                continue
             record = next(
-                (disk for disk in disk_records if isinstance(disk, dict)
-                 and disk.get("devname") == devname),
+                (disk for disk in disk_records if disk.get("devname") == devname),
                 None,
             )
             if record is None:
@@ -163,14 +222,6 @@ class TrueNASClient:
             else:
                 states.append(DiskState(bay, path, True, str(matching_alert.get("formatted", "alert"))))
         return states
-
-@dataclasses.dataclass(frozen=True)
-class DiskState:
-    bay: int
-    path: Path
-    fault: bool
-    reason: str
-
 
 class LCD:
     def __init__(self, path: str):
@@ -277,11 +328,16 @@ def status_line(states: Iterable[DiskState]) -> str:
     states = list(states)
     faults = [str(state.bay) for state in states if state.fault]
     if faults:
-        return ("SMART ERR D" + ",D".join(faults))[:16]
+        line = "SMART ERR D" + faults[0]
+        for bay in faults[1:]:
+            candidate = f"{line},D{bay}"
+            if len(candidate) > 16:
+                break
+            line = candidate
+        return line[:16]
     if not states:
         return "SMART NO DISKS"
     return f"SMART OK {len(states)}/{len(states)}"[:16]
-
 
 def main() -> int:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -303,6 +359,7 @@ def main() -> int:
     lcd_on = True
     next_scan = 0.0
     states: list[DiskState] = []
+    consecutive_api_errors = 0
     try:
         lcd.set_power(True)
         hardware.set_status_ready()
@@ -316,15 +373,17 @@ def main() -> int:
             if now >= next_scan:
                 try:
                     states = api.refresh(mapping)
+                    consecutive_api_errors = 0
+                    for state in states:
+                        hardware.set_disk(state.bay, state.fault)
+                    line2 = status_line(states)
                 except Exception as exc:
-                    LOG.error("TrueNAS API refresh failed: %s", exc)
-                    states = [
-                        DiskState(bay, path, True, "TrueNAS API unavailable")
-                        for bay, path in sorted(mapping.items())
-                    ]
-                for state in states:
-                    hardware.set_disk(state.bay, state.fault)
-                line2 = status_line(states)
+                    consecutive_api_errors += 1
+                    LOG.error("TrueNAS API refresh failed (%d): %s", consecutive_api_errors, exc)
+                    if states and consecutive_api_errors < 3:
+                        line2 = status_line(states)
+                    else:
+                        line2 = "TRUENAS API ERR"
                 LOG.info("%s | %s", STATUS_LINE1, line2)
                 if lcd_on:
                     lcd.set_text(0, STATUS_LINE1)
@@ -342,7 +401,7 @@ def main() -> int:
                 lcd_on = True
                 last_wake = time.monotonic()
                 lcd.set_text(0, STATUS_LINE1)
-                lcd.set_text(1, status_line(states))
+                lcd.set_text(1, status_line(states) if states else "TRUENAS API ERR")
     finally:
         try:
             lcd.set_power(False)

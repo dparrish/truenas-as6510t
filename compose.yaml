@@ -1,6 +1,6 @@
 services:
   asustor-frontpanel:
-    image: asustor-frontpanel:0.1.16
+    image: asustor-frontpanel:0.1.17
     pull_policy: never
     restart: unless-stopped
     privileged: true
@@ -15,9 +15,9 @@ services:
       POLL_SECONDS: "300"
       LCD_STARTUP_DELAY_SECONDS: "6"
       STATUS_LINE1: "TrueNAS AS6510T"
-      # Override this after verifying physical bay order. The default below
-      # matches the current NAS disk enumeration (sda through sde).
-      BAY_DEVICE_MAP: "1=/host-dev/sda,2=/host-dev/sdb,3=/host-dev/sdc,4=/host-dev/sdd,5=/host-dev/sde"
+      # Optional explicit physical-bay map using stable /host-dev/disk/by-path/* links.
+      # When omitted, populated AS6510T bays are auto-discovered via PCI/ATA paths.
+      # BAY_DEVICE_MAP: "1=/host-dev/disk/by-path/pci-0000:0a:00.0-ata-2,2=/host-dev/disk/by-path/pci-0000:0a:00.0-ata-1"
     volumes:
       - /dev:/host-dev
       - /sys:/host-sys:ro
